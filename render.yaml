@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: trading-bot
+    runtime: python
+    plan: free
+    rootDir: .
+    buildCommand: pip install -r requirements.txt
+    startCommand: python serve.py
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      - key: SYMBOL
+        value: "BTC/USDT"
+      - key: TIMEFRAME
+        value: "1h"
+      - key: STRATEGY
+        value: "trend_pullback"
+      - key: BALANCE
+        value: "1000"
