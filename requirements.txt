@@ -1,0 +1,4 @@
+# Core: standard library only. No install needed for paper mode.
+# Optional (for live skeleton and extra data sources):
+ccxt>=4.0.0
+python-dotenv>=1.0.0
