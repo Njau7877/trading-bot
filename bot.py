@@ -1200,6 +1200,26 @@ class Bot:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.state = self.load_state()
+        self.live_mode = (os.getenv("LIVE_TRADING_ENABLED") == "true"
+                         and bool(os.getenv("API_KEY"))
+                         and bool(os.getenv("API_SECRET")))
+        self.live_executor = None
+        if self.live_mode:
+            try:
+                import live as live_mod
+                self.live_executor = live_mod.LiveExecutor(
+                    exchange_id=os.getenv("EXCHANGE", "bybit"),
+                    api_key=os.getenv("API_KEY"),
+                    api_secret=os.getenv("API_SECRET"),
+                    testnet=os.getenv("TESTNET", "true").lower() in ("1", "true", "yes"),
+                    symbol=self.args.symbol,
+                    proxy=os.getenv("PROXY_URL"),
+                )
+                print(f"Live mode ON: {os.getenv('EXCHANGE', 'bybit')} "
+                      f"({'testnet' if os.getenv('TESTNET', 'true').lower() in ('1','true','yes') else 'MAINNET'})")
+            except Exception as exc:
+                print(f"Live executor init failed, staying in paper mode: {exc}")
+                self.live_mode = False
 
     def default_state(self) -> dict:
         return {
@@ -2020,10 +2040,104 @@ class Bot:
             else:
                 self.log("no_signal", price=last["close"], reason=why)
 
+    def _enter_position(self, side: str, price: float, stop: float, target: float,
+                        qty: float, used: str, why: str, ts: int) -> None:
+        if not self.live_mode or self.live_executor is None:
+            entry_fee = FEE * qty * price
+            self.state["balance"] -= entry_fee
+            self.state["position"] = {
+                "side": side, "entry": price, "stop": stop, "target": target, "qty": qty,
+                "orig_qty": qty, "partial_done": False,
+                "opened_at": ts, "candle": iso(ts),
+                "strategy": self.strategy, "signal_strategy": used,
+            }
+            self.state["entry_times"].append(time.time())
+            self.state["trades_today"] += 1
+            self.log("paper_entry", price=price, stop=stop, target=target,
+                     qty=qty, fee=round(entry_fee, 4), side=side,
+                     candle=iso(ts), signal=why)
+            print(f"{iso(ts)}: PAPER ENTRY {side} ({used}) at {price}, "
+                  f"stop {stop}, target {target}, qty {qty}")
+            return
+        # live mode: place real orders on the exchange
+        try:
+            if side == "long":
+                self.live_executor.place_market_buy(qty)
+            else:
+                self.live_executor.place_market_sell(qty)
+            self.live_executor.place_stop_loss(stop, qty)
+            self.live_executor.place_take_profit(target, qty)
+            entry_fee = FEE * qty * price
+            self.state["balance"] -= entry_fee
+            self.state["position"] = {
+                "side": side, "entry": price, "stop": stop, "target": target, "qty": qty,
+                "orig_qty": qty, "partial_done": True,
+                "opened_at": ts, "candle": iso(ts),
+                "strategy": self.strategy, "signal_strategy": used,
+                "live": True,
+            }
+            self.state["entry_times"].append(time.time())
+            self.state["trades_today"] += 1
+            self.log("live_entry", price=price, stop=stop, target=target,
+                     qty=qty, fee=round(entry_fee, 4), side=side,
+                     candle=iso(ts), signal=why)
+            print(f"{iso(ts)}: LIVE ENTRY {side} ({used}) at {price}, "
+                  f"stop {stop}, target {target}, qty {qty}")
+        except Exception as exc:
+            self.log("live_entry_error", detail=clean(exc, 200))
+            print(f"{iso(ts)}: LIVE ENTRY FAILED: {clean(exc, 200)}")
+
+    def _check_live_position(self, last: dict) -> None:
+        """In live mode, detect if the exchange closed the position."""
+        pos = self.state.get("position")
+        if not pos or not self.live_executor:
+            return
+        try:
+            positions = self.live_executor.fetch_positions()
+            still_open = False
+            for p in positions:
+                contracts = p.get("contracts") or p.get("size") or 0
+                try:
+                    if abs(float(contracts)) > 0:
+                        still_open = True
+                        break
+                except Exception:
+                    pass
+            if still_open:
+                return
+            # closed on exchange: record exit at last close
+            exit_price = float(last["close"])
+            entry = float(pos["entry"])
+            qty = float(pos["qty"])
+            side = pos["side"]
+            if side == "long":
+                pnl = (exit_price - entry) * qty
+            else:
+                pnl = (entry - exit_price) * qty
+            fee = FEE * qty * exit_price
+            self.state["balance"] += pnl - fee
+            r = pnl / max(1e-9, abs(entry - pos["stop"]) * qty) if pos.get("stop") else 0.0
+            self.state["daily_r"] += r
+            self.state["closed_trades"] += 1
+            if pnl >= 0:
+                self.state["wins"] += 1
+            else:
+                self.state["losses"] += 1
+            self.state["realized_pnl"] += pnl
+            self.state["position"] = None
+            self.log("live_close", price=exit_price, pnl=round(pnl, 4),
+                     r=round(r, 4), side=side)
+            print(f"{iso(last['ts'])}: LIVE CLOSE {side} at {exit_price}, PnL {pnl:.2f}")
+        except Exception as exc:
+            print(f"live position check failed: {clean(exc, 120)}")
+
     def _cycle_trade(self, rows: list[dict], last: dict) -> None:
         pos = self.state.get("position")
         if pos:
-            self.manage_position(pos, last)
+            if pos.get("live") and self.live_mode and self.live_executor is not None:
+                self._check_live_position(last)
+            else:
+                self.manage_position(pos, last)
         if self.state.get("position") is None:
             side, why, used, htf_ok, htf_why = self._signal_with_htf(rows)
             self.state["last_signal"] = why
@@ -2049,21 +2163,7 @@ class Bot:
                 if qty <= 0:
                     self.log("skip", price=price, reason="size is zero")
                 else:
-                    entry_fee = FEE * qty * price
-                    self.state["balance"] -= entry_fee
-                    self.state["position"] = {
-                        "side": side, "entry": price, "stop": stop, "target": target, "qty": qty,
-                        "orig_qty": qty, "partial_done": False,
-                        "opened_at": last["ts"], "candle": iso(last["ts"]),
-                        "strategy": self.strategy, "signal_strategy": used,
-                    }
-                    self.state["entry_times"].append(time.time())
-                    self.state["trades_today"] += 1
-                    self.log("paper_entry", price=price, stop=stop, target=target,
-                             qty=qty, fee=round(entry_fee, 4), side=side,
-                             candle=iso(last["ts"]), signal=why)
-                    print(f"{iso(last['ts'])}: PAPER ENTRY {side} ({used}) at {price}, "
-                          f"stop {stop}, target {target}, qty {qty}")
+                    self._enter_position(side, price, stop, target, qty, used, why, last["ts"])
             else:
                 self.log("no_signal", price=last["close"], reason=why)
 

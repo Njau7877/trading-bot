@@ -37,6 +37,7 @@ STATUS = {
     "last_run": None,
     "trades": 0,
     "errors": 0,
+    "live_mode": False,
 }
 LOG_PATH = "/tmp/bot_log.csv"
 STATE_PATH = "/tmp/paper_state.json"
@@ -236,6 +237,7 @@ def run_bot():
     try:
         b = bot.Bot(args)
         BOT["instance"] = b
+        STATUS["live_mode"] = getattr(b, "live_mode", False)
         b.run()
     except Exception as exc:
         STATUS["running"] = False
@@ -414,7 +416,7 @@ def _landing(status):
 <span class="k">strategy</span>   <span class="v">{status['strategy']}</span>
 <span class="k">balance</span>    <span class="v">${status['balance']:,.2f}</span>
 <span class="k">feeds</span>      <span class="v">Swissquote · Binance · Yahoo · Coinbase · Frankfurter</span>
-<span class="k">mode</span>       <span class="g">PAPER (no real orders)</span>
+<span class="k">mode</span>       <span class="g">{'LIVE (testnet)' if status.get('live_mode') else 'PAPER (no real orders)'}</span>
 <span class="k">status</span>     {status_pill}
 <span class="k">uptime</span>     <span class="v">{uptime or "starting..."}</span></pre>
     </div>
@@ -648,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
                 "config": b.config() if b else {},
                 "demand": (b.state.get("demand") or {}) if b else {},
                 "proxy": bool(bot.proxy_url()) if b else False,
+    "live_mode": bool(getattr(b, "live_mode", False)) if b else False,
+                "live_mode": bool(getattr(b, "live_mode", False)) if b else False,
             }).encode()
             self._send(200, body, "application/json")
             return

@@ -95,11 +95,11 @@ Set `REALTIME_SECONDS` (default 5) to change the live check interval on the serv
 
 ## Live trading
 
-Live order placement is not enabled. `PAPER = True` is fixed in `bot.py`. The live
-branch stops the bot. `live.py` holds the skeleton (limit entry, stop loss, take
-profit, fill checker, cancel all). To use it you must set `LIVE_TRADING_ENABLED=true`
-in `.env`, use a testnet first, and pass `--i-understand-live-risk`. Read
-`live.py` before you touch it.
+Paper mode is the default. Live order placement is opt-in: set `LIVE_TRADING_ENABLED=true`,
+`EXCHANGE`, `API_KEY` and `API_SECRET` (and `TESTNET=true` for testnet). The bot then uses
+`live.py` (Bybit by default) to place market entries with stop loss and take profit on the
+chosen exchange through your proxy. The kill switch and daily, weekly and monthly loss limits
+stay active. Read `live.py` and its safety checklist before you enable it.
 
 ## Disclaimer
 
