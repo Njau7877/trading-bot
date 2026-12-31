@@ -465,6 +465,17 @@ def fetch_yahoo_quote(symbol: str, timeout: int = 10) -> dict:
     }
 
 
+def fetch_gold_quote(timeout: int = 10) -> dict:
+    """Live gold (XAU/USD) fallback from the public gold-api feed."""
+    raw = http_json("https://api.gold-api.com/price/XAU", timeout)
+    price = float(raw["price"])
+    return {
+        "price": price, "change_pct": 0.0, "high": price, "low": price,
+        "volume": 0.0, "bid": None, "ask": None,
+        "source": "gold-api", "time": int(time.time() * 1000),
+    }
+
+
 def live_quote(symbol: str, market: str = "crypto", source: str = "auto") -> dict:
     """Return a real-time quote for any supported market, with fallbacks."""
     if source == "yahoo":
@@ -480,7 +491,10 @@ def live_quote(symbol: str, market: str = "crypto", source: str = "auto") -> dic
                   ("Coinbase", fetch_coinbase_quote)]
     chain.append(("Yahoo", fetch_yahoo_quote))
     if not crypto:
-        chain.append(("Frankfurter", fetch_frankfurter_quote))
+        if symbol.upper().startswith("XAU"):
+            chain.append(("gold-api", lambda s: fetch_gold_quote()))
+        else:
+            chain.append(("Frankfurter", fetch_frankfurter_quote))
     errors = []
     for label, fn in chain:
         try:
