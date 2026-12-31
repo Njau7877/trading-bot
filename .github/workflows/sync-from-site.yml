@@ -1,0 +1,27 @@
+name: Sync bot code
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download updated bot files
+        run: |
+          base="https://trading-bot-sync-0rcwgf-preview.freebuff.site"
+          curl -fsSL "$base/bot.py" -o bot.py
+          curl -fsSL "$base/serve.py" -o serve.py
+          curl -fsSL "$base/test_bot.py" -o test_bot.py
+          curl -fsSL "$base/README.md" -o README.md
+          curl -fsSL "$base/env.example.txt" -o .env.example
+      - name: Commit and push
+        run: |
+          git config user.name "Sync Bot"
+          git config user.email "actions@users.noreply.github.com"
+          git rm --ignore-unmatch .github/workflows/sync-from-site.yml
+          git add bot.py serve.py test_bot.py README.md .env.example
+          git commit -m "Deploy real-time trading bot"
+          git push origin HEAD:main
