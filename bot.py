@@ -319,13 +319,18 @@ def fetch_candles(source: str, symbol: str, timeframe: str, limit: int,
             except Exception:
                 pass
             raise RuntimeError(f"Yahoo feed failed: {clean(exc, 120)}")
-    # auto for crypto: ccxt if installed, else public Binance, Coinbase, Yahoo.
+    # auto for crypto: ccxt if installed, then Coinbase, Binance and Yahoo.
+    errors = []
     try:
         import ccxt  # noqa: F401
-        return fetch_ccxt(symbol, timeframe, limit)
+        rows = fetch_ccxt(symbol, timeframe, limit)
+        if rows:
+            return rows
+        errors.append("ccxt: no candles")
     except ImportError:
         pass
-    errors = []
+    except Exception as exc:
+        errors.append(f"ccxt: {clean(exc, 120)}")
     # Coinbase first: it works from US servers, where Binance is often blocked.
     for label, fn in (("Coinbase", fetch_coinbase), ("Binance", fetch_binance)):
         try:
