@@ -28,6 +28,8 @@ import sys
 import time
 import urllib.request
 import urllib.parse
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -51,9 +53,11 @@ TIMEFRAME_MS = {
 }
 BINANCE_INTERVALS = set(TIMEFRAME_MS)
 COINBASE_GRANULARITY = {
-    "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "2h": 7200,
-    "4h": 14400, "1d": 86400,
+    "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1d": 86400,
 }
+# Coinbase has no 30m, 2h or 4h candles. Build them from 15m or 1h candles.
+COINBASE_RESAMPLE = {"30m": ("15m", 1_800_000), "2h": ("1h", 7_200_000),
+                     "4h": ("1h", 14_400_000)}
 STRATEGIES = ("trend_pullback", "range_breakout", "breakout_retest", "mean_reversion")
 STRATEGY_CHOICES = STRATEGIES + ("auto",)
 MARKETS = ("crypto", "forex", "binary")
@@ -64,6 +68,14 @@ MARKET_SYMBOLS = {
 }
 YAHOO_INTERVAL = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "1d": "1d"}
 YAHOO_RANGE = {"1m": "7d", "5m": "1mo", "15m": "1mo", "30m": "1mo", "1h": "3mo", "1d": "2y"}
+YAHOO_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+# Last feed that returned candles for each symbol (for the dashboard).
+CANDLE_FEEDS: dict[str, str] = {}
 BINARY_PAYOUT = 0.85
 HTF_FOR = {"1m": "15m", "5m": "1h", "15m": "1h", "30m": "4h", "1h": "4h",
            "2h": "1d", "4h": "1d", "1d": "1d"}
@@ -120,6 +132,22 @@ def candle(ts: int, o: float, h: float, l: float, c: float, v: float) -> dict:
             "close": float(c), "volume": float(v)}
 
 
+def resample_candles(rows: list[dict], step_ms: int) -> list[dict]:
+    """Group candles into larger buckets (for example 1h candles into 4h)."""
+    out: list[dict] = []
+    for r in rows:
+        bucket = (int(r["ts"]) // step_ms) * step_ms
+        if out and out[-1]["ts"] == bucket:
+            b = out[-1]
+            b["high"] = max(b["high"], r["high"])
+            b["low"] = min(b["low"], r["low"])
+            b["close"] = r["close"]
+            b["volume"] = b["volume"] + r["volume"]
+        else:
+            out.append(candle(bucket, r["open"], r["high"], r["low"], r["close"], r["volume"]))
+    return out
+
+
 def fetch_csv(path: Path) -> list[dict]:
     rows = []
     with path.open(newline="", encoding="utf-8-sig") as fh:
@@ -159,8 +187,11 @@ def fetch_binance(symbol: str, timeframe: str, limit: int, timeout: int = 20) ->
     return rows
 
 
-def http_json(url: str, timeout: int = 20):
-    req = urllib.request.Request(url, headers={"User-Agent": "top-1-trader-course-bot/1.0"})
+def http_json(url: str, timeout: int = 20, headers: dict | None = None):
+    hdrs = {"User-Agent": "top-1-trader-course-bot/1.0"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     with open_url(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -168,37 +199,55 @@ def http_json(url: str, timeout: int = 20):
 YAHOO_HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
 
 
-def yahoo_json(path: str, timeout: int = 20):
-    """Try both Yahoo hosts so one rate-limited host does not stop the bot."""
+def yahoo_json(path: str, timeout: int = 12):
+    """Try both Yahoo hosts with browser headers. Retry once on a 429."""
     last_exc = None
     for host in YAHOO_HOSTS:
-        try:
-            return http_json(host + path, timeout)
-        except Exception as exc:
-            last_exc = exc
+        for _ in range(2):
+            try:
+                return http_json(host + path, timeout, YAHOO_HEADERS)
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code != 429:
+                    break
+                time.sleep(0.5)
+            except Exception as exc:
+                last_exc = exc
+                break
     raise last_exc
 
 
 def fetch_coinbase(symbol: str, timeframe: str, limit: int, timeout: int = 20) -> list[dict]:
-    if timeframe not in COINBASE_GRANULARITY:
+    step_ms = None
+    base_tf = timeframe
+    if timeframe in COINBASE_RESAMPLE:
+        base_tf, step_ms = COINBASE_RESAMPLE[timeframe]
+    if base_tf not in COINBASE_GRANULARITY:
         raise ValueError(f"Timeframe {timeframe} is not supported by the Coinbase feed")
     base, quote = (symbol.split("/") + ["USDT"])[:2]
     if quote == "USDT":
         quote = "USD"
-    product = f"{base}-{quote}".upper()
-    gran = COINBASE_GRANULARITY[timeframe]
+    if base.upper() == "XAU":
+        product = "PAXG-USD"  # Pax Gold: one token tracks one troy ounce of gold
+    else:
+        product = f"{base}-{quote}".upper()
+    gran = COINBASE_GRANULARITY[base_tf]
     url = f"https://api.exchange.coinbase.com/products/{product}/candles?granularity={gran}"
     raw = http_json(url, timeout)
     if not isinstance(raw, list):
         raise RuntimeError(f"Coinbase returned no candles for {product}")
     rows = [candle(k[0] * 1000, k[3], k[2], k[1], k[4], k[5]) for k in raw]
     rows.sort(key=lambda x: x["ts"])
-    if len(rows) > limit:
-        rows = rows[-limit:]
     now_ms = int(utc_now().timestamp() * 1000)
     step = gran * 1000
     if rows and rows[-1]["ts"] + step > now_ms:
         rows.pop()
+    if step_ms:
+        rows = resample_candles(rows, step_ms)
+        if rows and rows[-1]["ts"] + step_ms > now_ms:
+            rows.pop()
+    if len(rows) > limit:
+        rows = rows[-limit:]
     return rows
 
 
@@ -270,7 +319,11 @@ def fetch_yahoo(symbol: str, timeframe: str, limit: int, timeout: int = 20) -> l
 
 
 def fetch_frankfurter_candles(symbol: str, limit: int, timeout: int = 20) -> list[dict]:
-    """Daily forex candles from the public Frankfurter (ECB) time series."""
+    """Daily forex candles from the public Frankfurter (ECB) time series.
+
+    The ECB publishes one rate per day. Open is the prior close. High and low
+    come from open and close. Volume is zero. These candles are daily only.
+    """
     base, quote = (symbol.upper().replace("-", "/").split("/") + ["USD"])[:2]
     if quote == "USDT":
         quote = "USD"
@@ -282,13 +335,16 @@ def fetch_frankfurter_candles(symbol: str, limit: int, timeout: int = 20) -> lis
     raw = http_json(f"https://api.frankfurter.dev/v1/{start}..{end}?base={base}&symbols={quote}", timeout)
     rates = raw.get("rates") or {}
     rows = []
+    prev = None
     for day in sorted(rates):
         value = rates[day].get(quote)
         if value is None:
             continue
         ts = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
-        price = float(value)
-        rows.append(candle(ts, price, price, price, price, 0.0))
+        close = float(value)
+        open_ = close if prev is None else prev
+        rows.append(candle(ts, open_, max(open_, close), min(open_, close), close, 0.0))
+        prev = close
     if len(rows) > limit:
         rows = rows[-limit:]
     if not rows:
@@ -296,59 +352,96 @@ def fetch_frankfurter_candles(symbol: str, limit: int, timeout: int = 20) -> lis
     return rows
 
 
+def note_candle_feed(symbol: str, label: str) -> None:
+    CANDLE_FEEDS[symbol.upper()] = label
+
+
+def candle_feed(symbol: str) -> str:
+    return CANDLE_FEEDS.get(str(symbol).upper(), "")
+
+
 def fetch_candles(source: str, symbol: str, timeframe: str, limit: int,
                   csv_path: str = "", market: str = "") -> list[dict]:
     if csv_path:
+        note_candle_feed(symbol, "CSV file")
         return fetch_csv(Path(csv_path))
+    gold_proxy = symbol.upper().startswith("XAU")
     if source == "yahoo":
-        return fetch_yahoo(symbol, timeframe, limit)
-    if source == "ccxt":
-        return fetch_ccxt(symbol, timeframe, limit)
-    if source == "coinbase":
-        return fetch_coinbase(symbol, timeframe, limit)
-    if source == "binance":
-        return fetch_binance(symbol, timeframe, limit)
-    if market in ("forex", "binary"):
+        rows = fetch_yahoo(symbol, timeframe, limit)
+    elif source == "ccxt":
+        rows = fetch_ccxt(symbol, timeframe, limit)
+    elif source == "coinbase":
+        rows = fetch_coinbase(symbol, timeframe, limit)
+    elif source == "binance":
+        rows = fetch_binance(symbol, timeframe, limit)
+    elif market in ("forex", "binary") and not is_crypto_symbol(symbol):
+        errors = []
         try:
-            return fetch_yahoo(symbol, timeframe, limit)
+            rows = fetch_yahoo(symbol, timeframe, limit)
+            if rows:
+                note_candle_feed(symbol, f"Yahoo {timeframe}")
+                return rows
+            errors.append("Yahoo: no candles")
         except Exception as exc:
+            errors.append(f"Yahoo: {clean(exc, 120)}")
+        if gold_proxy:
+            try:
+                rows = fetch_coinbase(symbol, timeframe, limit)
+                if rows:
+                    note_candle_feed(symbol, f"Coinbase PAXG {timeframe} (gold proxy)")
+                    return rows
+                errors.append("Coinbase PAXG: no candles")
+            except Exception as exc:
+                errors.append(f"Coinbase PAXG: {clean(exc, 120)}")
+        if timeframe == "1d":
             try:
                 rows = fetch_frankfurter_candles(symbol, limit)
                 if rows:
+                    note_candle_feed(symbol, "Frankfurter daily (ECB)")
                     return rows
-            except Exception:
+                errors.append("Frankfurter: no candles")
+            except Exception as exc:
+                errors.append(f"Frankfurter: {clean(exc, 120)}")
+        else:
+            errors.append("no intraday forex feed worked; use timeframe 1d for ECB daily candles")
+        raise RuntimeError("No forex candle feed worked: " + "; ".join(errors))
+    else:
+        # auto for crypto: Coinbase first (it works on US servers where Binance is blocked),
+        # then Binance, then ccxt if installed, then Yahoo.
+        errors = []
+        rows = []
+        for label, fn in (("Coinbase", fetch_coinbase), ("Binance", fetch_binance)):
+            try:
+                rows = fn(symbol, timeframe, limit)
+                if rows:
+                    break
+                errors.append(f"{label}: no candles")
+            except Exception as exc:
+                errors.append(f"{label}: {clean(exc, 120)}")
+        if not rows:
+            try:
+                import ccxt  # noqa: F401
+                rows = fetch_ccxt(symbol, timeframe, limit)
+                if not rows:
+                    errors.append("ccxt: no candles")
+            except ImportError:
                 pass
-            raise RuntimeError(f"Yahoo feed failed: {clean(exc, 120)}")
-    # auto for crypto: ccxt if installed, then Coinbase, Binance and Yahoo.
-    errors = []
-    try:
-        import ccxt  # noqa: F401
-        rows = fetch_ccxt(symbol, timeframe, limit)
-        if rows:
-            return rows
-        errors.append("ccxt: no candles")
-    except ImportError:
-        pass
-    except Exception as exc:
-        errors.append(f"ccxt: {clean(exc, 120)}")
-    # Coinbase first: it works from US servers, where Binance is often blocked.
-    for label, fn in (("Coinbase", fetch_coinbase), ("Binance", fetch_binance)):
-        try:
-            rows = fn(symbol, timeframe, limit)
-            if rows:
-                return rows
-            errors.append(f"{label}: no candles")
-        except Exception as exc:
-            errors.append(f"{label}: {clean(exc, 120)}")
-    for label, fn in (("Yahoo", fetch_yahoo),):
-        try:
-            rows = fn(symbol, timeframe, limit)
-            if rows:
-                return rows
-            errors.append(f"{label}: no candles")
-        except Exception as exc:
-            errors.append(f"{label}: {clean(exc, 120)}")
-    raise RuntimeError("No public candle feed worked: " + "; ".join(errors))
+            except Exception as exc:
+                errors.append(f"ccxt: {clean(exc, 120)}")
+        if not rows:
+            try:
+                rows = fetch_yahoo(symbol, timeframe, limit)
+                if not rows:
+                    errors.append("Yahoo: no candles")
+            except Exception as exc:
+                errors.append(f"Yahoo: {clean(exc, 120)}")
+        if not rows:
+            raise RuntimeError("No public candle feed worked: " + "; ".join(errors))
+    if source in ("yahoo", "ccxt", "coinbase", "binance"):
+        labels = {"yahoo": "Yahoo", "ccxt": "ccxt", "coinbase": "Coinbase", "binance": "Binance"}
+        extra = " PAXG (gold proxy)" if (source == "coinbase" and gold_proxy) else ""
+        note_candle_feed(symbol, f"{labels[source]}{extra} {timeframe}")
+    return rows
 
 
 # --------------------------------------------------------------------------- live market
@@ -414,6 +507,34 @@ def fetch_coinbase_quote(symbol: str, timeout: int = 10) -> dict:
     }
 
 
+_CHANGE_CACHE: dict[str, tuple[float, float]] = {}
+
+
+def change_from_previous_close(symbol: str, price: float) -> float:
+    """Daily change percent for a forex or gold quote (cached 10 minutes)."""
+    key = str(symbol).upper().replace("-", "/")
+    now = time.time()
+    hit = _CHANGE_CACHE.get(key)
+    if hit and now - hit[0] < 600:
+        base = hit[1]
+        return round((price - base) / base * 100.0, 2) if base else 0.0
+    base = 0.0
+    try:
+        if key.startswith("XAU"):
+            stats = http_json("https://api.exchange.coinbase.com/products/PAXG-USD/stats", 10)
+            base = float(stats.get("open") or 0.0)
+        else:
+            base_code, quote = (key.split("/") + ["USD"])[:2]
+            day = (utc_now() - timedelta(days=1)).date().isoformat()
+            raw = http_json(f"https://api.frankfurter.dev/v1/{day}?base={base_code}&symbols={quote}", 10)
+            base = float((raw.get("rates") or {}).get(quote) or 0.0)
+    except Exception:
+        base = 0.0
+    if base > 0:
+        _CHANGE_CACHE[key] = (now, base)
+    return round((price - base) / base * 100.0, 2) if base else 0.0
+
+
 def fetch_frankfurter_quote(symbol: str, timeout: int = 10) -> dict:
     """Daily forex fallback from the public Frankfurter (ECB) feed."""
     base, quote = (symbol.upper().replace("-", "/").split("/") + ["USD"])[:2]
@@ -426,10 +547,31 @@ def fetch_frankfurter_quote(symbol: str, timeout: int = 10) -> dict:
     if rate is None:
         raise RuntimeError(f"Frankfurter has no rate for {symbol}")
     price = float(rate)
+    day = raw.get("date", "")
     return {
-        "price": price, "change_pct": 0.0, "high": price, "low": price,
-        "volume": 0.0, "bid": None, "ask": None,
-        "source": "Frankfurter (daily)", "time": int(time.time() * 1000),
+        "price": price, "change_pct": change_from_previous_close(symbol, price),
+        "high": price, "low": price, "volume": 0.0, "bid": None, "ask": None,
+        "source": f"Frankfurter (ECB daily, {day})" if day else "Frankfurter (ECB daily)",
+        "time": int(time.time() * 1000),
+    }
+
+
+def fetch_swissquote_quote(symbol: str, timeout: int = 10) -> dict:
+    """Live forex and metal quote (bid/ask) from the public Swissquote feed."""
+    sym = symbol.upper().replace("-", "/")
+    raw = http_json(f"https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/{sym}", timeout)
+    if not isinstance(raw, list) or not raw:
+        raise RuntimeError(f"Swissquote has no quote for {symbol}")
+    prices = raw[0].get("spreadProfilePrices") or []
+    best = next((p for p in prices if p.get("spreadProfile") == "premium"), prices[0] if prices else None)
+    if not best:
+        raise RuntimeError(f"Swissquote has no price for {symbol}")
+    bid, ask = float(best["bid"]), float(best["ask"])
+    price = round((bid + ask) / 2.0, 5)
+    return {
+        "price": price, "change_pct": change_from_previous_close(symbol, price),
+        "high": price, "low": price, "volume": 0.0, "bid": bid, "ask": ask,
+        "source": "Swissquote", "time": int(raw[0].get("ts") or time.time() * 1000),
     }
 
 
@@ -470,8 +612,8 @@ def fetch_gold_quote(timeout: int = 10) -> dict:
     raw = http_json("https://api.gold-api.com/price/XAU", timeout)
     price = float(raw["price"])
     return {
-        "price": price, "change_pct": 0.0, "high": price, "low": price,
-        "volume": 0.0, "bid": None, "ask": None,
+        "price": price, "change_pct": change_from_previous_close("XAU/USD", price),
+        "high": price, "low": price, "volume": 0.0, "bid": None, "ask": None,
         "source": "gold-api", "time": int(time.time() * 1000),
     }
 
@@ -491,6 +633,7 @@ def live_quote(symbol: str, market: str = "crypto", source: str = "auto") -> dic
                   ("Coinbase", fetch_coinbase_quote)]
     chain.append(("Yahoo", fetch_yahoo_quote))
     if not crypto:
+        chain.append(("Swissquote", fetch_swissquote_quote))
         if symbol.upper().startswith("XAU"):
             chain.append(("gold-api", lambda s: fetch_gold_quote()))
         else:
@@ -1147,9 +1290,17 @@ class Bot:
         htf_tf = self.args.htf_timeframe or HTF_FOR.get(self.args.timeframe, "4h")
         if self.market in ("forex", "binary") and htf_tf not in YAHOO_INTERVAL:
             htf_tf = "1d" if self.args.timeframe == "1h" else "1h"
-        htf_rows = fetch_candles(self.args.source, self.args.symbol, htf_tf,
-                                 max(self.args.limit, 200), self.args.htf_csv, self.market)
-        return htf_tf, htf_rows
+        try:
+            htf_rows = fetch_candles(self.args.source, self.args.symbol, htf_tf,
+                                     max(self.args.limit, 200), self.args.htf_csv, self.market)
+            return htf_tf, htf_rows
+        except Exception:
+            is_fiat = self.market in ("forex", "binary") and not is_crypto_symbol(self.args.symbol)
+            if is_fiat and htf_tf != "1d":
+                htf_rows = fetch_candles(self.args.source, self.args.symbol, "1d",
+                                         max(self.args.limit, 200), self.args.htf_csv, self.market)
+                return "1d", htf_rows
+            raise
 
     def htf_check(self, strategy: str, side: str, rows: list[dict]) -> tuple[bool, str]:
         """Module 09: higher timeframe must agree before an entry."""
@@ -1719,6 +1870,7 @@ class Bot:
         out = {
             "market": self.market, "symbol": self.args.symbol,
             "timeframe": self.args.timeframe, "time": iso(last["ts"]),
+            "source": candle_feed(self.args.symbol),
             "price": last["close"], "regime": regime_for(rows),
             "adx": round(last.get("adx14", 0.0), 1), "rsi": round(last.get("rsi14", 0.0), 1),
             "demand": demand, "htf": htf_note, "signals": [],
@@ -1739,35 +1891,48 @@ class Bot:
                        "reason": why, "score": score, "grade": grade_for(score) if side else "-"}
         return out
 
+    def _scan_one(self, sym: str, market: str, tf: str) -> dict:
+        rows = fetch_candles(self.args.source, sym, tf,
+                             max(int(self.args.limit), 120), "", market)
+        if not rows:
+            raise RuntimeError("no candles")
+        rows = with_indicators(rows)
+        last = rows[-1]
+        demand = demand_for(rows)
+        side, why, used = best_signal(rows)
+        score = setup_score(used, side, rows, None, demand)
+        base = float(rows[-25]["close"]) if len(rows) > 24 else float(rows[0]["close"])
+        change = round((float(last["close"]) - base) / base * 100.0, 2) if base else 0.0
+        return {
+            "symbol": sym, "price": last["close"], "change_pct": change,
+            "source": candle_feed(sym),
+            "regime": regime_for(rows), "adx": round(last.get("adx14", 0.0), 1),
+            "rsi": round(last.get("rsi14", 0.0), 1),
+            "side": side or "none", "strategy": used if side else "-",
+            "reason": why, "score": score,
+            "grade": grade_for(score) if side else "-", "demand": demand,
+        }
+
     def scan_market(self) -> dict:
         """Scan every symbol in the current market and rank the best setups."""
         market = self.market
         tf = self.args.timeframe
         items, errors = [], []
         symbols = MARKET_SYMBOLS.get(market, [self.args.symbol])
-        for sym in symbols:
+
+        def work(sym):
             try:
-                rows = fetch_candles(self.args.source, sym, tf,
-                                     max(int(self.args.limit), 120), "", market)
-                if not rows:
-                    raise RuntimeError("no candles")
-                rows = with_indicators(rows)
-                last = rows[-1]
-                demand = demand_for(rows)
-                side, why, used = best_signal(rows)
-                score = setup_score(used, side, rows, None, demand)
-                base = float(rows[-25]["close"]) if len(rows) > 24 else float(rows[0]["close"])
-                change = round((float(last["close"]) - base) / base * 100.0, 2) if base else 0.0
-                items.append({
-                    "symbol": sym, "price": last["close"], "change_pct": change,
-                    "regime": regime_for(rows), "adx": round(last.get("adx14", 0.0), 1),
-                    "rsi": round(last.get("rsi14", 0.0), 1),
-                    "side": side or "none", "strategy": used if side else "-",
-                    "reason": why, "score": score,
-                    "grade": grade_for(score) if side else "-", "demand": demand,
-                })
+                return self._scan_one(sym, market, tf), None
             except Exception as exc:
-                errors.append(f"{sym}: {clean(exc, 100)}")
+                return None, f"{sym}: {clean(exc, 140)}"
+
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(symbols)))) as pool:
+            results = list(pool.map(work, symbols))
+        for item, err in results:
+            if item is not None:
+                items.append(item)
+            if err:
+                errors.append(err)
         items.sort(key=lambda it: (it["side"] != "none", it["score"],
                                    it["demand"].get("score", 0)), reverse=True)
         return {"market": market, "timeframe": tf, "items": items,

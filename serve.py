@@ -132,7 +132,7 @@ if(scanBtn){scanBtn.addEventListener('click',async()=>{
   if(!pre)return;
   if(!r.ok){pre.textContent='Error: '+(r.error||'');return;}
   const lines=[];
-  lines.push(r.market.toUpperCase()+' '+r.symbol+' '+r.timeframe+' | price '+r.price+' | regime '+r.regime+' | ADX '+r.adx+' | RSI '+r.rsi);
+  lines.push(r.market.toUpperCase()+' '+r.symbol+' '+r.timeframe+' | price '+r.price+' | regime '+r.regime+' | ADX '+r.adx+' | RSI '+r.rsi+' | candles '+(r.source||'n/a'));
   if(r.demand){lines.push('Market demand '+r.demand.score+'/100 ('+r.demand.label+') | buyers '+r.demand.buy_pressure+'% | volume x'+r.demand.volume_ratio+' | momentum '+r.demand.momentum_pct+'%');}
   if(r.htf){lines.push('Higher timeframe: '+r.htf);}
   r.signals.forEach(function(s){lines.push(s.strategy+': '+s.side+' | score '+(s.score!==undefined?s.score+' ('+s.grade+')':'-')+' - '+s.reason);});
@@ -149,7 +149,7 @@ if(scanMarketBtn){scanMarketBtn.addEventListener('click',async()=>{
   const lines=['MARKET SCAN '+r.market.toUpperCase()+' '+r.timeframe+' at '+r.time];
   r.items.forEach(function(it,i){
     const setup=it.side==='none'?'no setup':it.side.toUpperCase()+' '+it.strategy;
-    lines.push((i+1)+'. '+it.symbol+' '+setup+' | score '+it.score+' ('+it.grade+') | price '+it.price+' | change '+it.change_pct+'% | '+it.regime+' | demand '+it.demand.score+' ('+it.demand.label+')');
+    lines.push((i+1)+'. '+it.symbol+' '+setup+' | score '+it.score+' ('+it.grade+') | price '+it.price+' | change '+it.change_pct+'% | '+it.regime+' | demand '+it.demand.score+' ('+it.demand.label+') | candles '+(it.source||'n/a'));
   });
   if(r.errors&&r.errors.length){lines.push('Some feeds failed: '+r.errors.join(' | '));}
   box.textContent=lines.join('\n');

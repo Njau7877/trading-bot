@@ -410,6 +410,85 @@ def test_scan_signals_scored():
         bot.fetch_candles = orig
 
 
+def test_coinbase_gold_proxy_and_resample():
+    import time as _time
+    now_s = int(_time.time())
+    base = (now_s // 3600) * 3600 - 8 * 3600
+    raw = [[base - 3600 * i, 100.0 + i, 101.0 + i, 99.0 + i, 100.5 + i, 1.0] for i in range(10)]
+    seen = {}
+
+    def fake_http_json(url, timeout=20, headers=None):
+        seen["url"] = url
+        return raw
+
+    orig = bot.http_json
+    bot.http_json = fake_http_json
+    try:
+        rows = bot.fetch_coinbase("XAU/USD", "1h", 5)
+        assert "PAXG-USD" in seen["url"]
+        assert rows
+        rows2 = bot.fetch_coinbase("BTC/USDT", "4h", 50)
+        assert "granularity=3600" in seen["url"]
+        assert rows2
+        assert all(r["high"] >= r["open"] and r["low"] <= r["close"] for r in rows2)
+    finally:
+        bot.http_json = orig
+
+
+def test_fetch_candles_gold_proxy_and_daily_only_fallback():
+    rows = make_rows(60)
+    orig_yahoo, orig_cb, orig_http = bot.fetch_yahoo, bot.fetch_coinbase, bot.http_json
+
+    def bad_yahoo(*a, **k):
+        raise RuntimeError("Yahoo: HTTP Error 429")
+
+    bot.fetch_yahoo = bad_yahoo
+    bot.fetch_coinbase = lambda symbol, timeframe, limit: rows
+    bot.http_json = lambda url, timeout=20, headers=None: {
+        "rates": {"2026-12-30": {"USD": 1.05}, "2026-12-31": {"USD": 1.06}}
+    }
+    try:
+        got = bot.fetch_candles("auto", "XAU/USD", "1h", 50, "", "forex")
+        assert got == rows
+        assert "PAXG" in bot.candle_feed("XAU/USD")
+        bot.fetch_coinbase = lambda *a, **k: []
+        try:
+            bot.fetch_candles("auto", "EUR/USD", "1h", 50, "", "forex")
+            raise AssertionError("intraday forex should not use daily candles")
+        except RuntimeError as exc:
+            assert "1d" in str(exc)
+        daily = bot.fetch_candles("auto", "EUR/USD", "1d", 50, "", "forex")
+        assert len(daily) == 2
+        assert daily[0]["open"] == 1.05 and daily[0]["close"] == 1.05
+        assert daily[1]["open"] == 1.05 and daily[1]["high"] == 1.06
+        assert daily[1]["low"] == 1.05 and daily[1]["close"] == 1.06
+    finally:
+        bot.fetch_yahoo, bot.fetch_coinbase, bot.http_json = orig_yahoo, orig_cb, orig_http
+
+
+def test_swissquote_quote_mid_and_spread():
+    payload = [{"ts": 1798720948713, "spreadProfilePrices": [
+        {"spreadProfile": "elite", "bid": 1.0, "ask": 1.2},
+        {"spreadProfile": "premium", "bid": 1.0599, "ask": 1.0601},
+    ]}]
+    orig_http = bot.http_json
+    orig_cache = dict(bot._CHANGE_CACHE)
+    bot.http_json = lambda url, timeout=20, headers=None: (
+        payload if "swissquote" in url else {"open": "100.0"})
+    try:
+        q = bot.fetch_swissquote_quote("EUR/USD")
+        assert q["source"] == "Swissquote"
+        assert abs(q["price"] - 1.06) < 1e-9
+        assert q["bid"] == 1.0599 and q["ask"] == 1.0601
+        assert q["change_pct"] == 0.0
+        g = bot.fetch_swissquote_quote("XAU/USD")
+        assert g["source"] == "Swissquote" and g["bid"] == 1.0599
+    finally:
+        bot.http_json = orig_http
+        bot._CHANGE_CACHE.clear()
+        bot._CHANGE_CACHE.update(orig_cache)
+
+
 if __name__ == "__main__":
     import traceback
     tests = [test_indicators_no_crash, test_signal_functions_return_tuple,
@@ -423,7 +502,10 @@ if __name__ == "__main__":
              test_fixed_strategy_still_blocked_by_htf, test_demand_for_trend,
              test_setup_score_confluence, test_live_status_position_and_binary,
              test_realtime_tick_closes_stop, test_realtime_tick_settles_binary,
-             test_scan_market_ranks, test_scan_signals_scored]
+             test_scan_market_ranks, test_scan_signals_scored,
+             test_coinbase_gold_proxy_and_resample,
+             test_fetch_candles_gold_proxy_and_daily_only_fallback,
+             test_swissquote_quote_mid_and_spread]
     failed = 0
     for t in tests:
         try:

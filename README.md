@@ -8,11 +8,11 @@ proof of future results.
 
 ## What it does
 
-- Three paper markets: crypto (Binance, Coinbase, ccxt or Yahoo), forex (Yahoo), and binary options (paper expiry and payout).
+- Three paper markets: crypto (Coinbase, Binance, ccxt or Yahoo), forex and gold (Yahoo, then Swissquote for live quotes and Coinbase PAXG for gold candles), and binary options (paper expiry and payout).
 - Five strategy choices: trend pullback, range breakout, breakout retest, mean reversion, and `auto` (picks the best setup for the current market regime).
 - Long and short signals, ATR-based stops, 2R targets, partial profit at 1R, breakeven stop, trailing stop under the 20 EMA.
 - Indicators: EMA 20/50, RSI, ATR, Bollinger Bands, MACD, Stochastic, ADX and volume context.
-- Real-time engine: live price quote (Binance for crypto, Yahoo for forex, metals and fallback), live open P&L in R, and live stop, target and binary expiry checks between candles.
+- Real-time engine: live price quote (Binance and Coinbase for crypto, Yahoo and Swissquote for forex and metals), live open P&L in R, and live stop, target and binary expiry checks between candles.
 - Market demand: buyer and seller pressure from price action and volume, plus volume surge and momentum. Shown as a 0 to 100 score and a label.
 - Setup score: every setup gets a 0 to 100 confluence score and a grade (A to D) from regime, ADX, RSI, MACD, volume, demand and higher-timeframe direction.
 - Market scanner: scans every symbol in the current market, scores all setups and ranks the strongest first.
@@ -54,11 +54,22 @@ python3 backtest.py --csv btc_1h.csv --all
 python3 risk_of_ruin.py --win-rate 0.4 --avg-win 2.5 --avg-loss 1.0
 ```
 
-No install and no API keys are needed for paper mode. The bot reads public Binance
-klines, then falls back to public Coinbase candles. ccxt is optional. Live quotes
-come from the public Binance ticker for crypto and the public Yahoo chart feed for
-forex, metals and fallback. Set `REALTIME_SECONDS` (default 5) to change the live
-check interval on the server.
+No install and no API keys are needed for paper mode. The bot uses public feeds and
+tries the next one when a feed fails:
+
+- Crypto quotes: Binance, then Binance.US, then Coinbase, then Yahoo.
+- Forex and gold quotes: Yahoo, then Swissquote (live bid and ask), then gold-api
+  for gold or Frankfurter (ECB) for currencies.
+- Crypto candles: Coinbase, then Binance, then ccxt (optional), then Yahoo. Coinbase
+  has no 30m, 2h or 4h candles, so the bot builds them from 15m and 1h candles.
+- Forex and gold candles: Yahoo first. If Yahoo is blocked (for example on a US cloud
+  server), gold uses Coinbase PAXG (Pax Gold: one token tracks one troy ounce of gold)
+  for intraday candles, and currencies use Frankfurter daily ECB candles on the 1d
+  timeframe only. The bot does not label daily candles as hourly candles.
+- Each scanner row shows the candle feed it used, for example `Yahoo 1h`,
+  `Coinbase PAXG 1h (gold proxy)` or `Frankfurter daily (ECB)`.
+
+Set `REALTIME_SECONDS` (default 5) to change the live check interval on the server.
 
 ## Files
 
