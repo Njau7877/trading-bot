@@ -165,6 +165,20 @@ def http_json(url: str, timeout: int = 20):
         return json.loads(resp.read().decode("utf-8"))
 
 
+YAHOO_HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
+
+
+def yahoo_json(path: str, timeout: int = 20):
+    """Try both Yahoo hosts so one rate-limited host does not stop the bot."""
+    last_exc = None
+    for host in YAHOO_HOSTS:
+        try:
+            return http_json(host + path, timeout)
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
+
+
 def fetch_coinbase(symbol: str, timeframe: str, limit: int, timeout: int = 20) -> list[dict]:
     if timeframe not in COINBASE_GRANULARITY:
         raise ValueError(f"Timeframe {timeframe} is not supported by the Coinbase feed")
@@ -226,9 +240,9 @@ def fetch_yahoo(symbol: str, timeframe: str, limit: int, timeout: int = 20) -> l
         raise ValueError(f"Timeframe {timeframe} is not supported by the Yahoo feed")
     ticker = urllib.parse.quote(yahoo_symbol(symbol))
     interval = YAHOO_INTERVAL[timeframe]
-    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-           f"?interval={interval}&range={YAHOO_RANGE[timeframe]}&includePrePost=false")
-    raw = http_json(url, timeout)
+    path = (f"/v8/finance/chart/{ticker}"
+            f"?interval={interval}&range={YAHOO_RANGE[timeframe]}&includePrePost=false")
+    raw = yahoo_json(path, timeout)
     try:
         result = raw["chart"]["result"][0]
         stamps = result["timestamp"]
@@ -255,6 +269,33 @@ def fetch_yahoo(symbol: str, timeframe: str, limit: int, timeout: int = 20) -> l
     return rows
 
 
+def fetch_frankfurter_candles(symbol: str, limit: int, timeout: int = 20) -> list[dict]:
+    """Daily forex candles from the public Frankfurter (ECB) time series."""
+    base, quote = (symbol.upper().replace("-", "/").split("/") + ["USD"])[:2]
+    if quote == "USDT":
+        quote = "USD"
+    if base in CRYPTO_BASES or base == "XAU":
+        raise RuntimeError(f"Frankfurter has no rate for {symbol}")
+    days = min(max(int(limit), 10), 365)
+    start = (utc_now() - timedelta(days=days * 2 + 7)).date().isoformat()
+    end = utc_now().date().isoformat()
+    raw = http_json(f"https://api.frankfurter.dev/v1/{start}..{end}?base={base}&symbols={quote}", timeout)
+    rates = raw.get("rates") or {}
+    rows = []
+    for day in sorted(rates):
+        value = rates[day].get(quote)
+        if value is None:
+            continue
+        ts = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        price = float(value)
+        rows.append(candle(ts, price, price, price, price, 0.0))
+    if len(rows) > limit:
+        rows = rows[-limit:]
+    if not rows:
+        raise RuntimeError(f"Frankfurter has no candles for {symbol}")
+    return rows
+
+
 def fetch_candles(source: str, symbol: str, timeframe: str, limit: int,
                   csv_path: str = "", market: str = "") -> list[dict]:
     if csv_path:
@@ -271,6 +312,12 @@ def fetch_candles(source: str, symbol: str, timeframe: str, limit: int,
         try:
             return fetch_yahoo(symbol, timeframe, limit)
         except Exception as exc:
+            try:
+                rows = fetch_frankfurter_candles(symbol, limit)
+                if rows:
+                    return rows
+            except Exception:
+                pass
             raise RuntimeError(f"Yahoo feed failed: {clean(exc, 120)}")
     # auto for crypto: ccxt if installed, else public Binance, Coinbase, Yahoo.
     try:
@@ -279,7 +326,8 @@ def fetch_candles(source: str, symbol: str, timeframe: str, limit: int,
     except ImportError:
         pass
     errors = []
-    for label, fn in (("Binance", fetch_binance), ("Coinbase", fetch_coinbase)):
+    # Coinbase first: it works from US servers, where Binance is often blocked.
+    for label, fn in (("Coinbase", fetch_coinbase), ("Binance", fetch_binance)):
         try:
             rows = fn(symbol, timeframe, limit)
             if rows:
@@ -299,14 +347,15 @@ def fetch_candles(source: str, symbol: str, timeframe: str, limit: int,
 
 
 # --------------------------------------------------------------------------- live market
-def fetch_binance_quote(symbol: str, timeout: int = 10) -> dict:
-    """Real-time crypto quote from the public Binance ticker."""
+def fetch_binance_quote(symbol: str, timeout: int = 10, host: str = "https://api.binance.com",
+                        label: str = "Binance") -> dict:
+    """Real-time crypto quote from a public Binance ticker."""
     pair = symbol.replace("/", "").replace("-", "").upper()
-    raw = http_json(f"https://api.binance.com/api/v3/ticker/24hr?symbol={pair}", timeout)
+    raw = http_json(f"{host}/api/v3/ticker/24hr?symbol={pair}", timeout)
     price = float(raw["lastPrice"])
     bid = ask = None
     try:
-        book = http_json(f"https://api.binance.com/api/v3/ticker/bookTicker?symbol={pair}", timeout)
+        book = http_json(f"{host}/api/v3/ticker/bookTicker?symbol={pair}", timeout)
         bid, ask = float(book["bidPrice"]), float(book["askPrice"])
     except Exception:
         pass
@@ -316,17 +365,75 @@ def fetch_binance_quote(symbol: str, timeout: int = 10) -> dict:
         "high": float(raw.get("highPrice", price)),
         "low": float(raw.get("lowPrice", price)),
         "volume": float(raw.get("quoteVolume", 0.0)),
-        "bid": bid, "ask": ask, "source": "Binance",
+        "bid": bid, "ask": ask, "source": label,
         "time": int(time.time() * 1000),
+    }
+
+
+def fetch_binance_us_quote(symbol: str, timeout: int = 10) -> dict:
+    """Real-time crypto quote from the US Binance ticker."""
+    return fetch_binance_quote(symbol, timeout, "https://api.binance.us", "Binance.US")
+
+
+CRYPTO_BASES = {"BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ADA", "LTC"}
+
+
+def is_crypto_symbol(symbol: str) -> bool:
+    base, _, quote = symbol.upper().partition("/")
+    return base in CRYPTO_BASES and quote in ("USD", "USDT")
+
+
+def fetch_coinbase_quote(symbol: str, timeout: int = 10) -> dict:
+    """Real-time crypto quote from the public Coinbase Exchange ticker."""
+    base, quote = (symbol.upper().replace("-", "/").split("/") + ["USD"])[:2]
+    if quote == "USDT":
+        quote = "USD"
+    product = f"{base}-{quote}"
+    stats = http_json(f"https://api.exchange.coinbase.com/products/{product}/stats", timeout)
+    price = float(stats["last"])
+    open_price = float(stats.get("open") or price) or price
+    bid = ask = None
+    try:
+        book = http_json(f"https://api.exchange.coinbase.com/products/{product}/ticker", timeout)
+        bid, ask = float(book["bid"]), float(book["ask"])
+    except Exception:
+        pass
+    return {
+        "price": price,
+        "change_pct": round((price - open_price) / open_price * 100.0, 2),
+        "high": float(stats.get("high") or price),
+        "low": float(stats.get("low") or price),
+        "volume": float(stats.get("volume") or 0.0),
+        "bid": bid, "ask": ask, "source": "Coinbase",
+        "time": int(time.time() * 1000),
+    }
+
+
+def fetch_frankfurter_quote(symbol: str, timeout: int = 10) -> dict:
+    """Daily forex fallback from the public Frankfurter (ECB) feed."""
+    base, quote = (symbol.upper().replace("-", "/").split("/") + ["USD"])[:2]
+    if quote == "USDT":
+        quote = "USD"
+    if base in CRYPTO_BASES or base == "XAU":
+        raise RuntimeError(f"Frankfurter has no rate for {symbol}")
+    raw = http_json(f"https://api.frankfurter.dev/v1/latest?base={base}&symbols={quote}", timeout)
+    rate = (raw.get("rates") or {}).get(quote)
+    if rate is None:
+        raise RuntimeError(f"Frankfurter has no rate for {symbol}")
+    price = float(rate)
+    return {
+        "price": price, "change_pct": 0.0, "high": price, "low": price,
+        "volume": 0.0, "bid": None, "ask": None,
+        "source": "Frankfurter (daily)", "time": int(time.time() * 1000),
     }
 
 
 def fetch_yahoo_quote(symbol: str, timeout: int = 10) -> dict:
     """Real-time forex, metal, or crypto quote from the public Yahoo chart feed."""
     ticker = urllib.parse.quote(yahoo_symbol(symbol))
-    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-           f"?interval=1m&range=1d&includePrePost=false")
-    raw = http_json(url, timeout)
+    path = (f"/v8/finance/chart/{ticker}"
+            f"?interval=1m&range=1d&includePrePost=false")
+    raw = yahoo_json(path, timeout)
     try:
         result = raw["chart"]["result"][0]
         meta = result["meta"]
@@ -357,13 +464,25 @@ def live_quote(symbol: str, market: str = "crypto", source: str = "auto") -> dic
     """Return a real-time quote for any supported market, with fallbacks."""
     if source == "yahoo":
         return fetch_yahoo_quote(symbol)
-    if market == "crypto" and source in ("auto", "binance", "ccxt"):
+    if source == "binance":
+        return fetch_binance_quote(symbol)
+    if source == "coinbase":
+        return fetch_coinbase_quote(symbol)
+    crypto = market == "crypto" or is_crypto_symbol(symbol)
+    chain = []
+    if crypto:
+        chain += [("Binance", fetch_binance_quote), ("Binance.US", fetch_binance_us_quote),
+                  ("Coinbase", fetch_coinbase_quote)]
+    chain.append(("Yahoo", fetch_yahoo_quote))
+    if not crypto:
+        chain.append(("Frankfurter", fetch_frankfurter_quote))
+    errors = []
+    for label, fn in chain:
         try:
-            return fetch_binance_quote(symbol)
-        except Exception:
-            if source == "binance":
-                raise
-    return fetch_yahoo_quote(symbol)
+            return fn(symbol)
+        except Exception as exc:
+            errors.append(f"{label}: {clean(exc, 80)}")
+    raise RuntimeError("No live quote feed worked: " + "; ".join(errors))
 
 
 # --------------------------------------------------------------------------- indicators
