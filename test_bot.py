@@ -1,3 +1,4 @@
+import argparse
 import csv
 import math
 import sys
@@ -28,6 +29,123 @@ def make_rows(n=80, trend="up"):
                      "close": c, "volume": 1000.0 + (i % 5) * 200})
         price = c
     return rows
+
+
+def make_trend_signal_rows():
+    rows = []
+    price = 100.0
+    for i in range(100):
+        o = price
+        c = price + 0.18
+        rows.append({"ts": i * 3600_000, "open": o, "high": max(o, c) + 0.08,
+                     "low": min(o, c) - 0.08, "close": c, "volume": 1000.0})
+        price = c
+    p = price
+    for _ in range(4):
+        o = p
+        c = p - 0.25
+        rows.append({"ts": len(rows) * 3600_000, "open": o, "high": max(o, c) + 0.08,
+                     "low": min(o, c) - 0.08, "close": c, "volume": 1000.0})
+        p = c
+    prev = rows[-1]
+    lvl = prev["high"]
+    rows.append({"ts": len(rows) * 3600_000, "open": prev["close"] - 0.02,
+                 "high": lvl + 0.3, "low": prev["close"] - 0.05,
+                 "close": lvl + 0.25, "volume": 2500.0})
+    return rows
+
+
+def make_range_signal_rows():
+    rows = []
+    p = 100.0
+    for i in range(120):
+        target = 100.0 + 0.4 * math.sin(i * 2 * math.pi / 20)
+        o, c = p, target
+        rows.append({"ts": i * 3600_000, "open": o, "high": max(o, c) + 0.03,
+                     "low": min(o, c) - 0.03, "close": c, "volume": 1000.0})
+        p = c
+    for _ in range(19):
+        o, c = p, p - 0.06
+        rows.append({"ts": len(rows) * 3600_000, "open": o, "high": max(o, c) + 0.03,
+                     "low": min(o, c) - 0.03, "close": c, "volume": 1000.0})
+        p = c
+    prev = rows[-1]
+    lvl = prev["high"]
+    rows.append({"ts": len(rows) * 3600_000, "open": prev["close"] - 0.02,
+                 "high": lvl + 0.1, "low": prev["close"] - 0.05,
+                 "close": lvl + 0.08, "volume": 500.0})
+    return rows
+
+
+def make_htf_rows(kind):
+    rows = []
+    p = 100.0
+    for i in range(120):
+        if kind == "flat":
+            target = 100.0 + 0.2 * math.sin((i + 2) * 2 * math.pi / 20)
+        elif kind == "up":
+            target = p + 0.2
+        else:
+            target = p - 0.2
+        o, c = p, target
+        rows.append({"ts": i * 14400_000, "open": o, "high": max(o, c) + 0.05,
+                     "low": min(o, c) - 0.05, "close": c, "volume": 1000.0})
+        p = c
+    return rows
+
+
+def run_auto_cycle(base_rows, htf_rows, strategy="auto"):
+    orig = bot.fetch_candles
+    def fake(source, symbol, timeframe, limit, csv, market=""):
+        return htf_rows if timeframe == "4h" else base_rows
+    bot.fetch_candles = fake
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            args = argparse.Namespace(
+                market="crypto", symbol="BTC/USDT", timeframe="1h", limit=200,
+                balance=1000.0, source="auto", csv="", htf_csv="", htf_timeframe="4h",
+                no_htf=False, expiry=1, payout=0.85, strategy=strategy,
+                state=str(Path(d) / "state.json"), log=str(Path(d) / "log.csv"),
+            )
+            b = bot.Bot(args)
+            b.cycle()
+            log_text = Path(args.log).read_text(encoding="utf-8") if Path(args.log).exists() else ""
+            return dict(b.state), log_text
+    finally:
+        bot.fetch_candles = orig
+
+
+def test_auto_htf_trend_data_opens():
+    state, _ = run_auto_cycle(make_trend_signal_rows(), make_htf_rows("up"))
+    pos = state.get("position")
+    assert pos is not None, state.get("last_signal")
+    assert pos["side"] == "long"
+    assert pos["signal_strategy"] == "trend_pullback"
+    assert "aligned" in state["last_signal"]
+
+
+def test_auto_htf_range_data_opens():
+    state, _ = run_auto_cycle(make_range_signal_rows(), make_htf_rows("flat"))
+    pos = state.get("position")
+    assert pos is not None, state.get("last_signal")
+    assert pos["side"] == "long"
+    assert pos["signal_strategy"] == "mean_reversion"
+    assert "aligned" in state["last_signal"]
+
+
+def test_auto_htf_relaxes_instead_of_blocking():
+    state, _ = run_auto_cycle(make_range_signal_rows(), make_htf_rows("down"))
+    pos = state.get("position")
+    assert pos is not None, state.get("last_signal")
+    assert pos["signal_strategy"] == "mean_reversion"
+    assert "filter relaxed" in state["last_signal"]
+
+
+def test_fixed_strategy_still_blocked_by_htf():
+    state, log_text = run_auto_cycle(make_range_signal_rows(), make_htf_rows("up"),
+                                     strategy="mean_reversion")
+    assert state.get("position") is None
+    assert "skip" in log_text
 
 
 def test_indicators_no_crash():
@@ -85,6 +203,7 @@ def test_htf_direction():
 
 
 def test_htf_allows_never_against():
+    # long strategies must not trade against a down higher timeframe
     ok, _ = bot.htf_allows("trend_pullback", "down")
     assert ok is False
     ok, _ = bot.htf_allows("trend_pullback", "up")
@@ -113,13 +232,198 @@ def test_backtest_htf_filter():
     assert isinstance(res["trades"], int)
 
 
+def test_yahoo_symbol_mapping():
+    assert bot.yahoo_symbol("EUR/USD") == "EURUSD=X"
+    assert bot.yahoo_symbol("BTC/USDT") == "BTC-USD"
+    assert bot.yahoo_symbol("XAU/USD") == "GC=F"
+
+
+def test_directional_signals_all_strategies():
+    rows = bot.with_indicators(make_rows(120, trend="down"))
+    for name in bot.STRATEGIES:
+        side, why = bot.direction_for(name, rows)
+        assert side in (None, "long", "short")
+        assert isinstance(why, str) and why
+    side, why, used = bot.signal_details("auto", rows)
+    assert side in (None, "long", "short")
+    assert used in bot.STRATEGIES
+
+
+def test_binary_open_and_settle():
+    with tempfile.TemporaryDirectory() as d:
+        args = argparse.Namespace(
+            market="binary", symbol="EUR/USD", timeframe="1m", limit=50,
+            balance=1000.0, source="auto", csv="", htf_csv="", htf_timeframe="",
+            no_htf=True, expiry=1, payout=0.85, strategy="auto",
+            state=str(Path(d) / "state.json"), log=str(Path(d) / "log.csv"),
+        )
+        b = bot.Bot(args)
+        cfg = b.set_config({"market": "binary", "symbol": "EUR/USD", "expiry": 2, "payout": 0.8})
+        assert cfg["market"] == "binary" and cfg["expiry"] == 2
+        c = b.open_binary("higher", price=1.1000, stake=10, settle_ts=1000)
+        assert c["side"] == "higher" and c["stake"] == 10
+        assert abs(b.state["balance"] - 990.0) < 1e-6
+        res = b._settle_binary_locked(1.1010, "test")
+        assert res["result"] == "win"
+        assert abs(b.state["balance"] - 1008.0) < 1e-6
+        assert b.state["binary_wins"] == 1
+
+
+def test_config_switch_market():
+    with tempfile.TemporaryDirectory() as d:
+        args = argparse.Namespace(
+            market="crypto", symbol="BTC/USDT", timeframe="1h", limit=50,
+            balance=1000.0, source="auto", csv="", htf_csv="", htf_timeframe="",
+            no_htf=True, expiry=1, payout=0.85, strategy="trend_pullback",
+            state=str(Path(d) / "state.json"), log=str(Path(d) / "log.csv"),
+        )
+        b = bot.Bot(args)
+        cfg = b.set_config({"market": "forex", "symbol": "", "timeframe": "5m", "strategy": "auto"})
+        assert cfg["market"] == "forex"
+        assert cfg["symbol"] == "EUR/USD"
+        assert cfg["timeframe"] == "5m"
+        assert cfg["strategy"] == "auto"
+
+
+def make_bot(d, market="crypto", symbol="BTC/USDT", **kw):
+    args = argparse.Namespace(
+        market=market, symbol=symbol, timeframe="1h", limit=120,
+        balance=1000.0, source="auto", csv="", htf_csv="", htf_timeframe="",
+        no_htf=True, expiry=1, payout=0.85, strategy="auto",
+        state=str(Path(d) / "state.json"), log=str(Path(d) / "log.csv"),
+    )
+    for k, v in kw.items():
+        setattr(args, k, v)
+    return bot.Bot(args)
+
+
+def test_demand_for_trend():
+    rows = bot.with_indicators(make_rows(80))
+    d = bot.demand_for(rows)
+    assert set(d) >= {"score", "label", "buy_pressure", "volume_ratio", "momentum_pct"}
+    assert 0 <= d["score"] <= 100
+    assert d["buy_pressure"] > 50
+    empty = bot.demand_for([])
+    assert empty["score"] == 50
+
+
+def test_setup_score_confluence():
+    rows = bot.with_indicators(make_trend_signal_rows())
+    good = {"score": 80, "label": "strong demand", "buy_pressure": 70.0,
+            "volume_ratio": 1.6, "momentum_pct": 1.0}
+    bad = {"score": 20, "label": "strong supply", "buy_pressure": 30.0,
+           "volume_ratio": 0.5, "momentum_pct": -1.0}
+    high = bot.setup_score("trend_pullback", "long", rows, "up", good)
+    low = bot.setup_score("trend_pullback", "long", rows, "down", bad)
+    assert 0 <= low < high <= 100
+    assert bot.grade_for(high) in ("A", "B", "C", "D")
+    assert bot.setup_score("trend_pullback", None, rows, "up", good) == 0
+
+
+def test_live_status_position_and_binary():
+    fake = {"price": 101.0, "change_pct": 1.0, "high": 102.0, "low": 99.0,
+            "volume": 10.0, "bid": 100.9, "ask": 101.1, "source": "Test", "time": 1}
+    orig = bot.live_quote
+    bot.live_quote = lambda *a, **k: dict(fake)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            b = make_bot(d)
+            b.open_trade("long", price=100.0, stop=98.0, target=104.0, qty=1.0)
+            live = b.live_status(force=True)
+            assert live["quote"]["price"] == 101.0
+            assert abs(live["position"]["pnl"] - 1.0) < 1e-6
+            assert abs(live["position"]["r"] - 0.5) < 1e-6
+        with tempfile.TemporaryDirectory() as d:
+            b = make_bot(d, market="binary", symbol="EUR/USD")
+            settle = int(__import__("time").time() * 1000) + 60000
+            b.open_binary("higher", price=1.1000, stake=10, settle_ts=settle)
+            bot.live_quote = lambda *a, **k: {**fake, "price": 1.1010}
+            live = b.live_status(force=True)
+            c = live["binary_contract"]
+            assert c["outcome"] == "higher" and c["winning"] is True
+            assert c["seconds_left"] > 0
+    finally:
+        bot.live_quote = orig
+
+
+def test_realtime_tick_closes_stop():
+    fake = {"price": 97.5, "change_pct": -2.0, "high": 100.0, "low": 97.0,
+            "volume": 1.0, "bid": 97.4, "ask": 97.6, "source": "Test", "time": 1}
+    orig = bot.live_quote
+    bot.live_quote = lambda *a, **k: dict(fake)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            b = make_bot(d)
+            b.open_trade("long", price=100.0, stop=98.0, target=104.0, qty=1.0)
+            live = b.realtime_tick()
+            assert b.state.get("position") is None
+            assert live.get("closed", {}).get("kind") == "stop"
+    finally:
+        bot.live_quote = orig
+
+
+def test_realtime_tick_settles_binary():
+    fake = {"price": 1.1010, "change_pct": 0.1, "high": 1.1020, "low": 1.0990,
+            "volume": 1.0, "bid": 1.1009, "ask": 1.1011, "source": "Test", "time": 1}
+    orig = bot.live_quote
+    bot.live_quote = lambda *a, **k: dict(fake)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            b = make_bot(d, market="binary", symbol="EUR/USD")
+            b.open_binary("higher", price=1.1000, stake=10, settle_ts=1000)
+            live = b.realtime_tick()
+            assert b.state.get("binary_contract") is None
+            assert live.get("settled", {}).get("result") == "win"
+    finally:
+        bot.live_quote = orig
+
+
+def test_scan_market_ranks():
+    orig = bot.fetch_candles
+    bot.fetch_candles = lambda source, symbol, timeframe, limit, csv, market="": make_trend_signal_rows()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            b = make_bot(d, market="crypto")
+            res = b.scan_market()
+            assert len(res["items"]) == len(bot.MARKET_SYMBOLS["crypto"])
+            assert res["items"][0]["side"] == "long"
+            scores = [it["score"] for it in res["items"] if it["side"] != "none"]
+            assert scores == sorted(scores, reverse=True)
+            assert "demand" in res["items"][0]
+    finally:
+        bot.fetch_candles = orig
+
+
+def test_scan_signals_scored():
+    orig = bot.fetch_candles
+    bot.fetch_candles = lambda source, symbol, timeframe, limit, csv, market="": make_trend_signal_rows()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            b = make_bot(d)
+            res = b.scan_signals()
+            assert "demand" in res and "htf" in res
+            assert len(res["signals"]) == len(bot.STRATEGIES)
+            for s in res["signals"]:
+                assert "score" in s and "grade" in s
+            assert "score" in res["best"] and "grade" in res["best"]
+    finally:
+        bot.fetch_candles = orig
+
+
 if __name__ == "__main__":
     import traceback
     tests = [test_indicators_no_crash, test_signal_functions_return_tuple,
              test_position_size, test_trend_pullback_needs_50, test_backtest_runs,
              test_backtest_all_strategies, test_htf_direction, test_htf_allows_never_against,
              test_risk_of_ruin_kelly, test_risk_of_ruin_streak, test_risk_of_ruin_recovery,
-             test_backtest_htf_filter]
+             test_backtest_htf_filter, test_yahoo_symbol_mapping,
+             test_directional_signals_all_strategies, test_binary_open_and_settle,
+             test_config_switch_market, test_auto_htf_trend_data_opens,
+             test_auto_htf_range_data_opens, test_auto_htf_relaxes_instead_of_blocking,
+             test_fixed_strategy_still_blocked_by_htf, test_demand_for_trend,
+             test_setup_score_confluence, test_live_status_position_and_binary,
+             test_realtime_tick_closes_stop, test_realtime_tick_settles_binary,
+             test_scan_market_ranks, test_scan_signals_scored]
     failed = 0
     for t in tests:
         try:

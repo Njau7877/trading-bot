@@ -8,43 +8,71 @@ proof of future results.
 
 ## What it does
 
-- Four strategies from Module 03: trend pullback, range breakout, breakout retest, mean reversion.
+- Three paper markets: crypto (Binance, Coinbase, ccxt or Yahoo), forex (Yahoo), and binary options (paper expiry and payout).
+- Five strategy choices: trend pullback, range breakout, breakout retest, mean reversion, and `auto` (picks the best setup for the current market regime).
+- Long and short signals, ATR-based stops, 2R targets, partial profit at 1R, breakeven stop, trailing stop under the 20 EMA.
+- Indicators: EMA 20/50, RSI, ATR, Bollinger Bands, MACD, Stochastic, ADX and volume context.
+- Real-time engine: live price quote (Binance for crypto, Yahoo for forex, metals and fallback), live open P&L in R, and live stop, target and binary expiry checks between candles.
+- Market demand: buyer and seller pressure from price action and volume, plus volume surge and momentum. Shown as a 0 to 100 score and a label.
+- Setup score: every setup gets a 0 to 100 confluence score and a grade (A to D) from regime, ADX, RSI, MACD, volume, demand and higher-timeframe direction.
+- Market scanner: scans every symbol in the current market, scores all setups and ranks the strongest first.
 - Multi-timeframe filter (Module 09): the higher timeframe sets direction. Never trade against it.
-- Position management (Module 10): partial profit at 1R, stop to breakeven, trailing stop under the 20 EMA.
 - Risk guards (Module 12): daily (3R), weekly (6R) and monthly (10R) loss limits, plus runaway-order and API-error guards.
+- Binary paper contracts with expiry in candles, payout percentage, win/loss/tie settlement and manual close.
+- Web dashboard to switch market, symbol, timeframe, strategy, binary expiry and payout, scan all strategies, scan the whole market, and watch live price, demand and open P&L. Live data refreshes every 3 seconds; the server checks stops and targets every 5 seconds (`REALTIME_SECONDS`).
 - Backtester with fees, stop, target, partials and higher-timeframe filter.
 - Risk of ruin calculator: losing streak odds, drawdown, recovery math, Kelly.
 - Trade journal (Module 06 template).
-- Live trading skeleton in live.py (locked by default, testnet first).
+- Live trading skeleton in `live.py` (locked by default, testnet first).
 
 ## Quick start
 
 ```
+# One check now (needs internet for the public candle feed)
 python3 bot.py --once
+
+# Pick a strategy
 python3 bot.py --once --strategy range_breakout
+
+# Pick a market (crypto, forex, binary)
+python3 bot.py --once --market forex --symbol EUR/USD --strategy auto
+python3 bot.py --once --market binary --symbol EUR/USD --expiry 2 --payout 0.85
+
+# Paper trade in a loop (default every 60 seconds; Ctrl+C stops it)
 python3 bot.py --loop --interval 60
+
+# Offline run from a CSV file
 python3 bot.py --once --csv btc_1h.csv
+
+# Higher timeframe filter
 python3 bot.py --once --csv btc_1h.csv --htf-csv btc_4h.csv
+
+# Backtest all 4 strategies
 python3 backtest.py --csv btc_1h.csv --all
+
+# Risk of ruin
 python3 risk_of_ruin.py --win-rate 0.4 --avg-win 2.5 --avg-loss 1.0
 ```
 
 No install and no API keys are needed for paper mode. The bot reads public Binance
-klines, then falls back to public Coinbase candles. ccxt is optional.
+klines, then falls back to public Coinbase candles. ccxt is optional. Live quotes
+come from the public Binance ticker for crypto and the public Yahoo chart feed for
+forex, metals and fallback. Set `REALTIME_SECONDS` (default 5) to change the live
+check interval on the server.
 
 ## Files
 
-- bot.py - the bot.
-- backtest.py - backtest on a CSV.
-- risk_of_ruin.py - risk of ruin calculator.
-- journal.py - append one trade to trade_journal.csv.
-- live.py - live trading skeleton (locked).
-- test_bot.py - tests. Run with python3 test_bot.py.
-- paper_state.json - created on first run.
-- bot_log.csv - one row per event.
-- trade_journal.csv - one row per trade.
+- `bot.py` - the bot (strategies, real-time quotes, demand, scoring, scanner).
+- `backtest.py` - backtest on a CSV.
+- `risk_of_ruin.py` - risk of ruin calculator.
+- `journal.py` - append one trade to trade_journal.csv.
+- `live.py` - live trading skeleton (locked).
+- `test_bot.py` - tests. Run with `python3 test_bot.py`.
+- `paper_state.json` - created on first run. Keeps the day's count across restarts.
+- `bot_log.csv` - one row per event.
+- `trade_journal.csv` - one row per trade.
 
-## Safety rules
+## Safety rules (read before you run)
 
 1. Paper trade first. Real money only after 30 paper trades with positive expectancy.
 2. Risk no more than 1% of the account per trade.
@@ -56,11 +84,11 @@ klines, then falls back to public Coinbase candles. ccxt is optional.
 
 ## Live trading
 
-Live order placement is not enabled. PAPER = True is fixed in bot.py. The live
-branch stops the bot. live.py holds the skeleton (limit entry, stop loss, take
-profit, fill checker, cancel all). To use it you must set LIVE_TRADING_ENABLED=true
-in .env, use a testnet first, and pass --i-understand-live-risk. Read live.py
-before you touch it.
+Live order placement is not enabled. `PAPER = True` is fixed in `bot.py`. The live
+branch stops the bot. `live.py` holds the skeleton (limit entry, stop loss, take
+profit, fill checker, cancel all). To use it you must set `LIVE_TRADING_ENABLED=true`
+in `.env`, use a testnet first, and pass `--i-understand-live-risk`. Read
+`live.py` before you touch it.
 
 ## Disclaimer
 
