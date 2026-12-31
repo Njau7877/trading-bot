@@ -1847,6 +1847,7 @@ class Bot:
                 self.args.no_htf = bool(no_htf)
             if market is not None or symbol not in (None, "") or timeframe is not None or strategy is not None:
                 self.state["last_candle_ts"] = 0
+                self._quote_cache = None
             self.save_state()
             return self.config()
 
