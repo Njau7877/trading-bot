@@ -1857,6 +1857,7 @@ class Bot:
             raise RuntimeError("no candles returned")
         rows = with_indicators(rows)
         last = rows[-1]
+        main_feed = candle_feed(self.args.symbol)
         htf_dir = None
         htf_note = "higher timeframe filter off"
         if not getattr(self.args, "no_htf", True):
@@ -1870,7 +1871,7 @@ class Bot:
         out = {
             "market": self.market, "symbol": self.args.symbol,
             "timeframe": self.args.timeframe, "time": iso(last["ts"]),
-            "source": candle_feed(self.args.symbol),
+            "source": main_feed,
             "price": last["close"], "regime": regime_for(rows),
             "adx": round(last.get("adx14", 0.0), 1), "rsi": round(last.get("rsi14", 0.0), 1),
             "demand": demand, "htf": htf_note, "signals": [],
