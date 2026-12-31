@@ -19,3 +19,5 @@ services:
         value: "trend_pullback"
       - key: BALANCE
         value: "1000"
+      - key: REALTIME_SECONDS
+        value: "5"
