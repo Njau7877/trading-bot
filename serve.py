@@ -413,6 +413,7 @@ def _landing(status):
 <span class="k">timeframe</span>  <span class="v">{status['timeframe']}</span>
 <span class="k">strategy</span>   <span class="v">{status['strategy']}</span>
 <span class="k">balance</span>    <span class="v">${status['balance']:,.2f}</span>
+<span class="k">feeds</span>      <span class="v">Swissquote · Binance · Yahoo · Coinbase · Frankfurter</span>
 <span class="k">mode</span>       <span class="g">PAPER (no real orders)</span>
 <span class="k">status</span>     {status_pill}
 <span class="k">uptime</span>     <span class="v">{uptime or "starting..."}</span></pre>
@@ -431,9 +432,10 @@ def _landing(status):
       <div class="card"><div class="icon">PM</div><h3>Position management</h3><p>ATR-based stops, partial profit at 1R, breakeven stop, then a trailing stop. Locks in gains while letting winners run.</p></div>
       <div class="card"><div class="icon">RG</div><h3>Risk guards</h3><p>Daily 3R, weekly 6R, monthly 10R. Plus runaway-order and API-error guards.</p></div>
       <div class="card"><div class="icon">IX</div><h3>Rich indicators</h3><p>EMA 20/50, RSI, ATR, Bollinger Bands, MACD, Stochastic, ADX and volume context.</p></div>
-      <div class="card"><div class="icon">RT</div><h3>Real-time engine</h3><p>Live price feed, live P&amp;L, and live stop, target and expiry checks between candles.</p></div>
+      <div class="card"><div class="icon">RT</div><h3>Real-time quotes</h3><p>Live price, bid and ask from Swissquote, Binance, Yahoo, Coinbase and gold-api. Updates every few seconds.</p></div>
+      <div class="card"><div class="icon">DF</div><h3>Data feeds</h3><p>Swissquote for forex and gold quotes. Binance and Coinbase for crypto. Yahoo for intraday forex candles. Coinbase PAXG as a gold proxy. Frankfurter daily as a fallback.</p></div>
       <div class="card"><div class="icon">MD</div><h3>Market demand</h3><p>Buyer and seller pressure from price action and volume. Every setup gets a 0 to 100 score and a grade.</p></div>
-      <div class="card"><div class="icon">SC</div><h3>Market scanner</h3><p>Scans every symbol in the market and ranks the strongest setup. One bot does many jobs.</p></div>
+      <div class="card"><div class="icon">SC</div><h3>Market scanner</h3><p>Scans every symbol in the market in parallel and ranks the strongest setup. Shows the candle feed used for each symbol.</p></div>
     </div>
   </div>
 </section>
@@ -487,7 +489,7 @@ def _landing(status):
     <p class="sub">Paper bot status, live market, scanner, setup and recent trades. Live data refreshes every few seconds.</p>
     <div class="panel" id="live-market">
       <h2>Live market</h2>
-      <p class="hint">Real-time price, market demand and open trade P&amp;L. Refreshes every 3 seconds. Paper mode only.</p>
+      <p class="hint">Real-time price, bid and ask, market demand and open trade P&amp;L. Shows the candle feed source. Refreshes every 3 seconds. Paper mode only.</p>
       <div class="grid-stats">
         <div class="stat"><div class="n" id="livePrice">--</div><div class="l">Live price</div></div>
         <div class="stat"><div class="n" id="liveChange">--</div><div class="l">Change</div></div>
